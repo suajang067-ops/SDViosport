@@ -2072,11 +2072,50 @@ namespace SDViOS.Loader
             }
         }
 
+        private static void GetNativeLandscapePixelSize(out int pixelW, out int pixelH)
+        {
+            var activeScene = GetActiveWindowScene();
+            CGRect bounds = CGRect.Empty;
+            nfloat scale = 2.0f;
+            try
+            {
+                if (activeScene?.Screen != null && !activeScene.Screen.Bounds.IsEmpty)
+                {
+                    bounds = activeScene.Screen.Bounds;
+                    scale = activeScene.Screen.Scale;
+                }
+                else if (activeScene?.CoordinateSpace != null && !activeScene.CoordinateSpace.Bounds.IsEmpty)
+                {
+                    bounds = activeScene.CoordinateSpace.Bounds;
+                    scale = UIScreen.MainScreen.Scale;
+                }
+                else if (!UIScreen.MainScreen.Bounds.IsEmpty)
+                {
+                    bounds = UIScreen.MainScreen.Bounds;
+                    scale = UIScreen.MainScreen.Scale;
+                }
+            }
+            catch { }
+
+            if (scale <= 0) scale = 2.0f;
+            double ptW = Math.Max((double)bounds.Width, (double)bounds.Height);
+            double ptH = Math.Min((double)bounds.Width, (double)bounds.Height);
+            if (ptW <= 0 || ptH <= 0)
+            {
+                pixelW = 1792;
+                pixelH = 828;
+                return;
+            }
+            pixelW = (int)Math.Round(ptW * (double)scale);
+            pixelH = (int)Math.Round(ptH * (double)scale);
+        }
+
         public static void ReviveGraphicsDeviceAndInstances(Game? runner, object? plat, UIViewController? vc, UIView? gameView)
         {
             if (runner == null) return;
             try
             {
+                GetNativeLandscapePixelSize(out int nativeW, out int nativeH);
                 Microsoft.Xna.Framework.Graphics.GraphicsDevice? currentGD = runner.GraphicsDevice;
                 var effectiveVC = vc ?? _activeGameVC;
                 if (plat != null && effectiveVC != null)
@@ -2206,15 +2245,33 @@ namespace SDViOS.Loader
                         isFsProp?.SetValue(gdm, true);
 
                         var pbbwProp = gdmType.GetProperty("PreferredBackBufferWidth", BindingFlags.Public | BindingFlags.Instance);
-                        pbbwProp?.SetValue(gdm, 1792);
+                        pbbwProp?.SetValue(gdm, nativeW);
 
                         var pbbhProp = gdmType.GetProperty("PreferredBackBufferHeight", BindingFlags.Public | BindingFlags.Instance);
-                        pbbhProp?.SetValue(gdm, 828);
+                        pbbhProp?.SetValue(gdm, nativeH);
                     }
                     catch { }
 
                     var gdField = gdmType.GetField("_graphicsDevice", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
                     currentGD = (gdField?.GetValue(gdm) as Microsoft.Xna.Framework.Graphics.GraphicsDevice) ?? currentGD;
+
+                    if (currentGD != null && (currentGD.PresentationParameters.BackBufferWidth != nativeW || currentGD.PresentationParameters.BackBufferHeight != nativeH || currentGD.Viewport.Width != nativeW || currentGD.Viewport.Height != nativeH))
+                    {
+                        try
+                        {
+                            currentGD.PresentationParameters.BackBufferWidth = nativeW;
+                            currentGD.PresentationParameters.BackBufferHeight = nativeH;
+                            currentGD.PresentationParameters.DisplayOrientation = Microsoft.Xna.Framework.DisplayOrientation.LandscapeLeft;
+                            currentGD.Viewport = new Microsoft.Xna.Framework.Graphics.Viewport(0, 0, nativeW, nativeH);
+                            var applyChangesMethod = gdmType.GetMethod("ApplyChanges", BindingFlags.Public | BindingFlags.Instance);
+                            applyChangesMethod?.Invoke(gdm, null);
+                            EngineLogger.Log($"[GameHost] Resized existing GraphicsDevice to native landscape ({nativeW}x{nativeH}).");
+                        }
+                        catch (Exception resizeEx)
+                        {
+                            EngineLogger.LogWarning($"[GameHost] Resize existing GraphicsDevice warning: {resizeEx.Message}");
+                        }
+                    }
 
                     if (currentGD == null)
                     {
@@ -2271,8 +2328,8 @@ namespace SDViOS.Loader
 
                                 if (pp != null)
                                 {
-                                    pp.BackBufferWidth = 1792;
-                                    pp.BackBufferHeight = 828;
+                                    pp.BackBufferWidth = nativeW;
+                                    pp.BackBufferHeight = nativeH;
                                     pp.BackBufferFormat = Microsoft.Xna.Framework.Graphics.SurfaceFormat.Color;
                                     pp.DepthStencilFormat = Microsoft.Xna.Framework.Graphics.DepthFormat.Depth24Stencil8;
                                     pp.IsFullScreen = true;
@@ -2373,12 +2430,11 @@ namespace SDViOS.Loader
                         var lmwField = instType.GetField("localMultiplayerWindow", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                         if (lmwField != null)
                         {
-                            currentGD = runner.GraphicsDevice ?? (gdm as GraphicsDeviceManager)?.GraphicsDevice;
-                            int targetW = (currentGD != null && currentGD.PresentationParameters.BackBufferWidth > 0) ? currentGD.PresentationParameters.BackBufferWidth : 1792;
-                            int targetH = (currentGD != null && currentGD.PresentationParameters.BackBufferHeight > 0) ? currentGD.PresentationParameters.BackBufferHeight : 828;
+                            int targetW = nativeW;
+                            int targetH = nativeH;
 
                             var rect = (Rectangle)(lmwField.GetValue(inst) ?? Rectangle.Empty);
-                            if (rect.Width <= 0 || rect.Height <= 0 || (rect.Width == 896 && targetW > 896))
+                            if (rect.Width != targetW || rect.Height != targetH)
                             {
                                 lmwField.SetValue(inst, new Rectangle(0, 0, targetW, targetH));
                                 EngineLogger.Log($"[GameHost] Initialized instance localMultiplayerWindow to {targetW}x{targetH}");
@@ -2440,8 +2496,8 @@ namespace SDViOS.Loader
                         currentGD = runner.GraphicsDevice ?? (gdm as GraphicsDeviceManager)?.GraphicsDevice;
                         if (currentGD != null)
                         {
-                            int targetW = currentGD.PresentationParameters.BackBufferWidth > 0 ? currentGD.PresentationParameters.BackBufferWidth : 1792;
-                            int targetH = currentGD.PresentationParameters.BackBufferHeight > 0 ? currentGD.PresentationParameters.BackBufferHeight : 828;
+                            int targetW = nativeW;
+                            int targetH = nativeH;
 
                             var screenProp = instType.GetProperty("screen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                             var screenField = instType.GetField("_screen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
@@ -2586,22 +2642,21 @@ namespace SDViOS.Loader
                         currentGD = runner.GraphicsDevice ?? (gdm as GraphicsDeviceManager)?.GraphicsDevice;
                         if (currentGD != null)
                         {
-                            int vpW = Math.Max(currentGD.PresentationParameters.BackBufferWidth, currentGD.PresentationParameters.BackBufferHeight);
-                            int vpH = Math.Min(currentGD.PresentationParameters.BackBufferWidth, currentGD.PresentationParameters.BackBufferHeight);
-                            if (vpW <= 0) vpW = 1792;
-                            if (vpH <= 0) vpH = 828;
+                            int vpW = nativeW;
+                            int vpH = nativeH;
 
-                            if (currentGD.Viewport.Width < currentGD.Viewport.Height)
+                            if (currentGD.Viewport.Width != vpW || currentGD.Viewport.Height != vpH ||
+                                currentGD.PresentationParameters.BackBufferWidth != vpW || currentGD.PresentationParameters.BackBufferHeight != vpH)
                             {
                                 currentGD.Viewport = new Microsoft.Xna.Framework.Graphics.Viewport(0, 0, vpW, vpH);
                                 currentGD.PresentationParameters.BackBufferWidth = vpW;
                                 currentGD.PresentationParameters.BackBufferHeight = vpH;
                                 currentGD.PresentationParameters.DisplayOrientation = Microsoft.Xna.Framework.DisplayOrientation.LandscapeLeft;
-                                EngineLogger.Log($"[GameHost] Corrected GraphicsDevice Viewport to Landscape ({vpW}x{vpH})");
+                                EngineLogger.Log($"[GameHost] Corrected GraphicsDevice Viewport to Native Landscape ({vpW}x{vpH})");
                             }
 
                             var vp = (Microsoft.Xna.Framework.Graphics.Viewport)(ddvField.GetValue(null) ?? default(Microsoft.Xna.Framework.Graphics.Viewport));
-                            if (vp.Width <= 0 || vp.Height <= 0 || vp.Width < vp.Height)
+                            if (vp.Width != vpW || vp.Height != vpH)
                             {
                                 ddvField.SetValue(null, currentGD.Viewport);
                                 EngineLogger.Log($"[GameHost] Synchronized Game1.defaultDeviceViewport to {currentGD.Viewport.Width}x{currentGD.Viewport.Height}");
