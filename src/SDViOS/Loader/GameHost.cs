@@ -518,6 +518,152 @@ namespace SDViOS.Loader
             return !string.IsNullOrEmpty(sdvPath);
         }
 
+        private static string PatchSmapiConsoleCalls(string smapiDllPath)
+        {
+            if (string.IsNullOrEmpty(smapiDllPath) || !File.Exists(smapiDllPath))
+                return smapiDllPath;
+
+            try
+            {
+                byte[] smapiBytes = File.ReadAllBytes(smapiDllPath);
+                var resolver = new Mono.Cecil.DefaultAssemblyResolver();
+                try
+                {
+                    string? dir = Path.GetDirectoryName(smapiDllPath);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                        resolver.AddSearchDirectory(dir);
+                    if (!string.IsNullOrEmpty(BundleDir) && Directory.Exists(BundleDir))
+                        resolver.AddSearchDirectory(BundleDir);
+                    if (!string.IsNullOrEmpty(GameRootDir) && Directory.Exists(GameRootDir))
+                        resolver.AddSearchDirectory(GameRootDir);
+                    if (!string.IsNullOrEmpty(DocumentsDir) && Directory.Exists(DocumentsDir))
+                        resolver.AddSearchDirectory(DocumentsDir);
+                    string docInternal = Path.Combine(DocumentsDir, "smapi-internal");
+                    if (Directory.Exists(docInternal))
+                        resolver.AddSearchDirectory(docInternal);
+                    string bundleInternal = Path.Combine(BundleDir, "smapi-internal");
+                    if (Directory.Exists(bundleInternal))
+                        resolver.AddSearchDirectory(bundleInternal);
+                }
+                catch { }
+
+                var readerParams = new Mono.Cecil.ReaderParameters { AssemblyResolver = resolver };
+                using var asm = Mono.Cecil.AssemblyDefinition.ReadAssembly(new MemoryStream(smapiBytes), readerParams);
+                var mod = asm.MainModule;
+
+                int patchedCount = 0;
+                var typeStack = new System.Collections.Generic.Stack<Mono.Cecil.TypeDefinition>(mod.Types);
+                while (typeStack.Count > 0)
+                {
+                    var type = typeStack.Pop();
+                    if (type.HasNestedTypes)
+                    {
+                        foreach (var nested in type.NestedTypes)
+                            typeStack.Push(nested);
+                    }
+
+                    if (!type.HasMethods) continue;
+                    foreach (var method in type.Methods)
+                    {
+                        if (!method.HasBody) continue;
+                        foreach (var inst in method.Body.Instructions)
+                        {
+                            if ((inst.OpCode == Mono.Cecil.Cil.OpCodes.Call || inst.OpCode == Mono.Cecil.Cil.OpCodes.Callvirt) &&
+                                inst.Operand is Mono.Cecil.MethodReference mr &&
+                                mr.DeclaringType?.FullName == "System.Console")
+                            {
+                                string name = mr.Name;
+                                int paramCount = mr.Parameters.Count;
+                                string retType = mr.ReturnType.FullName;
+
+                                if (paramCount == 1 && retType == "System.Void" &&
+                                    (name == "set_InputEncoding" ||
+                                     name == "set_OutputEncoding" ||
+                                     name == "set_Title" ||
+                                     name == "set_ForegroundColor" ||
+                                     name == "set_BackgroundColor" ||
+                                     name == "set_TreatControlCAsInput" ||
+                                     name == "add_CancelKeyPress" ||
+                                     name == "remove_CancelKeyPress"))
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Pop;
+                                    inst.Operand = null;
+                                    patchedCount++;
+                                }
+                                else if (paramCount == 0 && retType == "System.Void" &&
+                                    (name == "ResetColor" || name == "Clear" || name == "Beep"))
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Nop;
+                                    inst.Operand = null;
+                                    patchedCount++;
+                                }
+                                else if (paramCount == 0 && name == "get_BackgroundColor")
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4_0;
+                                    inst.Operand = null;
+                                    patchedCount++;
+                                }
+                                else if (paramCount == 0 && name == "get_ForegroundColor")
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4_7;
+                                    inst.Operand = null;
+                                    patchedCount++;
+                                }
+                                else if (paramCount == 0 && name == "get_Title" && retType == "System.String")
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Ldstr;
+                                    inst.Operand = "";
+                                    patchedCount++;
+                                }
+                                else if (paramCount == 0 && retType == "System.Int32" &&
+                                    (name == "get_WindowWidth" || name == "get_BufferWidth"))
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4;
+                                    inst.Operand = 120;
+                                    patchedCount++;
+                                }
+                                else if (paramCount == 0 && retType == "System.Int32" &&
+                                    (name == "get_WindowHeight" || name == "get_BufferHeight"))
+                                {
+                                    inst.OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4;
+                                    inst.Operand = 40;
+                                    patchedCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (patchedCount == 0)
+                    return smapiDllPath;
+
+                using var msOut = new MemoryStream();
+                asm.Write(msOut);
+                byte[] patchedBytes = msOut.ToArray();
+
+                try
+                {
+                    File.WriteAllBytes(smapiDllPath, patchedBytes);
+                    EngineLogger.Log($"[GameHost] Neutralized {patchedCount} unsupported System.Console call(s) in '{smapiDllPath}'.");
+                    return smapiDllPath;
+                }
+                catch
+                {
+                    string fallbackDir = Path.Combine(DocumentsDir, "smapi-internal");
+                    Directory.CreateDirectory(fallbackDir);
+                    string fallbackPath = Path.Combine(fallbackDir, Path.GetFileName(smapiDllPath));
+                    File.WriteAllBytes(fallbackPath, patchedBytes);
+                    EngineLogger.Log($"[GameHost] Neutralized {patchedCount} unsupported System.Console call(s) and saved to '{fallbackPath}'.");
+                    return fallbackPath;
+                }
+            }
+            catch (Exception ex)
+            {
+                EngineLogger.LogWarning($"[GameHost] PatchSmapiConsoleCalls warning: {ex.Message}");
+                return smapiDllPath;
+            }
+        }
+
         public static void Launch(string[] args)
         {
             AppDelegate.ConfigureAudioSession();
@@ -568,6 +714,7 @@ namespace SDViOS.Loader
                     // Auto-patch SMAPI and Stardew Valley dlls if in writable location to prevent premature disposal / kill
                     sdvPath = RuntimeSmapiPatcher.EnsureGameRunnerPatched(sdvPath);
                     smapiPath = RuntimeSmapiPatcher.EnsureSmapiPatched(smapiPath);
+                    smapiPath = PatchSmapiConsoleCalls(smapiPath);
                     RuntimeSmapiPatcher.EnsureModsPatched(ModsDir);
 
                     Environment.SetEnvironmentVariable("SMAPI_INTERNAL_PATH", smapiInternalDir);
